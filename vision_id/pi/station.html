@@ -32,8 +32,16 @@
         <button class="grey" onclick="cancelRec()">Anuluj</button>
         <button class="grey" onclick="testSound()">Test dźwięku</button></div>
       <div class="dim" style="margin-top:6px">Po kliknięciu: dojście → <b>2 krótkie piknięcia</b> = start za 3 s →
-        nagranie → <b>długi niski dźwięk</b> = koniec. Wynik dekodera pojawi się niżej ok. 40 s później.</div>
+        nagranie → <b>długi niski dźwięk</b> = koniec. Wynik dekodera (z FC i bez FC) pojawi się niżej ok. minuty później.</div>
     </div>
+    <div class="panel"><b>Ostrość</b> <span class="dim">(środek kadru, biała ramka)</span>
+      <div style="display:flex; align-items:baseline; gap:14px; margin:4px 0">
+        <span id="foc" style="font-size:34px; font-weight:700">-</span>
+        <span class="dim">max <span id="focmax">-</span> &nbsp; <span id="focpct"></span></span></div>
+      <div style="background:#333; height:14px; border-radius:3px"><div id="focbar" style="height:14px; width:0; border-radius:3px"></div></div>
+      <div style="margin-top:6px"><button class="grey" onclick="fetch('/focus_reset', {method: 'POST'})">Zeruj max</button>
+        <span class="dim">Kręć obiektywem powoli przez maksimum i wróć do niego (zielone = ≥95% max).
+        Celuj w coś z detalami na docelowej odległości. Przy auto-ekspozycji szum trochę skacze.</span></div></div>
     <div class="panel">Podgląd: <span id="exps"></span>
       <div class="dim">Nagrania zawsze z ekspozycją <span id="exprec"></span> µs.</div>
       <div class="dim" id="meta"></div></div>
@@ -43,7 +51,7 @@
 <div class="panel" style="margin-top:6px">
   <b>Nagrania</b> <span class="dim">(na Pi w ~/recordings)</span>
   <table id="recs"><thead><tr><th>nagranie</th><th>klatki / fps</th><th>odczyt ID</th><th>pierwsze ID</th>
-    <th>klatki z ID</th><th>fałszywe ID</th><th></th></tr></thead><tbody></tbody></table>
+    <th>klatki z ID</th><th>bez FC</th><th>fałszywe ID</th><th></th></tr></thead><tbody></tbody></table>
 </div>
 <script>
 let ctx = null;
@@ -80,11 +88,14 @@ function replay(name) { view.src = "/replay/" + name + "?" + Date.now(); viewinf
 
 function row(e) {
   const i = e.info || {}, r = e.result, p = e.progress;
-  let dec = '<span class="dim">czeka</span>', first = "", frac = "", wrong = "", btn = "";
+  let dec = '<span class="dim">czeka</span>', first = "", frac = "", nofc = "", wrong = "", btn = "";
   if (r) {
     dec = r.pierwsze_id_s === null ? '<span class="bad">brak ID</span>' : `<span class="ok">ID ${r.nadajnik_id}</span>`;
     first = r.pierwsze_id_s === null ? "-" : r.pierwsze_id_s + " s";
     frac = r.procent === null ? "-" : `${r.klatki_z_id_po_pierwszym[0]}/${r.klatki_z_id_po_pierwszym[1]} (${r.procent}%)`;
+    const b = r.bez_fc;
+    nofc = !b ? '<span class="dim">-</span>' : b.pierwsze_id_s === null ? '<span class="bad">brak ID</span>' :
+           `<span class="dim">od ${b.pierwsze_id_s} s, ${b.procent}%</span>`;
     const w = Object.entries(r.falszywe_id || {});
     wrong = w.length ? `<span class="bad">${w.map(([k, v]) => k + " (" + v + " kl.)").join(", ")}</span>` : '<span class="ok">brak</span>';
     btn = `<button onclick="replay('${e.name}')">Odtwórz</button> ` +
@@ -96,7 +107,7 @@ function row(e) {
                        `<a href="/download/${e.name}/paczka.zip"><button class="grey" title="raw.avi + ts.npy + info + wynik">paczka .zip</button></a> `;
   btn += `<button class="grey" style="background:#7b2b2b" onclick="del('${e.name}')">usuń</button>`;
   const fps = i.frames ? `${i.frames} / ${i.fps_measured}${i.gaps ? ' <span class="bad">luki ' + i.gaps + '</span>' : ''}` : "";
-  return `<tr><td>${e.name}</td><td>${fps}</td><td>${dec}</td><td>${first}</td><td>${frac}</td><td>${wrong}</td><td>${btn}</td></tr>`;
+  return `<tr><td>${e.name}</td><td>${fps}</td><td>${dec}</td><td>${first}</td><td>${frac}</td><td>${nofc}</td><td>${wrong}</td><td>${btn}</td></tr>`;
 }
 async function poll() {
   try {
@@ -104,12 +115,16 @@ async function poll() {
     line.textContent = s.line;
     document.getElementById("rec").disabled = s.mode !== "idle";
     exprec.textContent = s.exposure_rec;
-    meta.textContent = `nadajnik: ${s.arduino}  |  wolne miejsce: ${s.free_mb} MB`;
+    const fr = s.focus_max > 0 ? s.focus / s.focus_max : 0, fc = fr >= 0.95 ? "#81c784" : fr >= 0.8 ? "#ffd54f" : "#e57373";
+    foc.textContent = Math.round(s.focus); focmax.textContent = Math.round(s.focus_max);
+    focpct.textContent = Math.round(100 * fr) + "% max"; foc.style.color = fc;
+    focbar.style.width = Math.round(100 * fr) + "%"; focbar.style.background = fc;
+    meta.textContent = `nadajnik Arduino: ${s.arduino}  |  ${s.fc}  |  wolne miejsce: ${s.free_mb} MB`;
     exps.innerHTML = ["auto", "4000", "1000", "250", "125"].map(v =>
       `<button class="${v == s.preview_exp ? '' : 'grey'}" onclick="setExp('${v}')">${v}</button>`).join(" ");
     document.querySelector("#recs tbody").innerHTML = s.recordings.map(row).join("");
   } catch (e) { line.textContent = "brak połączenia z Pi"; }
-  setTimeout(poll, 700);
+  setTimeout(poll, 300);
 }
 poll();
 </script>

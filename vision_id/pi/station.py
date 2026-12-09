@@ -10,8 +10,9 @@ Kamera: IMX477 1332x990 @ 60 fps (wycinek środka sensora), obraz obrócony o 18
 Dźwięki gra przeglądarka na laptopie (zaplanowane od razu po kliknięciu, więc
 działają też przy karcie w tle). Nagranie trafia do ~/recordings/NN_nazwa/:
     raw.avi + ts.npy + info.json    (ten sam format co record.py / vision_id/recorder.py)
-Potem decode_rec.py liczy ID (na Pi ~29 klatek/s, czyli ~2x wolniej niż nagranie)
-i robi film z nakładką - wynik pojawia się na stronie, gdy będzie gotowy.
+    gyro.npy + attitude.npy         (gdy FC jest na USB, patrz fc_log.py)
+Potem decode_rt.py liczy ID dekoderem C++ z obrotem kamery z FC, i drugi raz bez FC dla porównania
+(decode_rec.py to stary dekoder w Pythonie), i robi film z nakładką - wynik pojawia się na stronie.
 
 Nadajnik (Arduino na /dev/ttyUSB0) jest otwarty przez cały czas, więc się nie resetuje.
 Kamerę może mieć tylko jeden program: przed record.py / sweep.py zatrzymaj station.py.
@@ -20,6 +21,7 @@ Kamerę może mieć tylko jeden program: przed record.py / sweep.py zatrzymaj st
 import argparse
 import json
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -43,6 +45,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, default=8000)
 ap.add_argument("--exposure", type=int, default=250, help="czas naświetlania nagrań [us]")
 ap.add_argument("--root", default=str(Path.home() / "recordings"))
+ap.add_argument("--no-flip", action="store_true", help="nie obracaj obrazu o 180° (zależy od mocowania kamery)")
+ap.add_argument("--preview-exp", default=None, help="ekspozycja podglądu po starcie: auto albo µs (domyślnie jak --exposure)")
 args = ap.parse_args()
 ROOT = Path(args.root)
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -57,19 +61,24 @@ try:
     ser.write(b"RUN\n")
     time.sleep(0.3)
     ard_cfg = ser.read(4096).decode(errors="replace").strip()
-except Exception as e:                   # bez nadajnika też działa (np. nagranie samego tła)
-    ard_cfg = f"brak nadajnika ({e})"
+except Exception as e:                   # bez nadajnika też działa (diody drona mrugają same)
+    ard_cfg = "nie podłączony" if not Path("/dev/ttyUSB0").exists() else f"błąd ({e})"
+
+# ------------------------------------------------------------------ FC
+from fc_log import open_fc, now_ms  # noqa: E402
+
+fc, fc_cfg = open_fc()
 
 # ------------------------------------------------------------------ kamera
 cam = Picamera2()
 cam.configure(cam.create_video_configuration(
     main={"size": (W, H), "format": "RGB888"}, sensor={"output_size": (W, H), "bit_depth": 10},
-    transform=Transform(hflip=1, vflip=1), buffer_count=8,
+    transform=Transform() if args.no_flip else Transform(hflip=1, vflip=1), buffer_count=8,
     controls={"FrameDurationLimits": (int(1e6 / FPS), int(1e6 / FPS))}))
 cam.start()
 
 lock = threading.Lock()
-st = {"mode": "idle", "msg": "", "preview_exp": str(args.exposure), "rec": None}
+st = {"mode": "idle", "msg": "", "focus": 0.0, "focus_max": 0.0, "preview_exp": args.preview_exp or str(args.exposure), "rec": None}
 latest = {"frame": None, "n": 0, "md": {}}
 jpeg = {"data": b"", "n": 0}
 jpeg_cond = threading.Condition()
@@ -117,12 +126,27 @@ def preview_loop() -> None:
         if latest["n"] == seen or latest["frame"] is None:
             continue
         seen = latest["n"]
-        small = cv2.resize(latest["frame"], (888, 660), interpolation=cv2.INTER_AREA)
+        frame = latest["frame"]
+        fh, fw = frame.shape[:2]
+        x0, y0, x1, y1 = fw // 4, fh // 4, 3 * fw // 4, 3 * fh // 4      # ostrość liczona w środku kadru, w pełnej rozdzielczości
+        gray = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+        foc = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+        st["focus"] = foc
+        st["focus_max"] = max(st["focus_max"], foc)
+        small = cv2.resize(frame, (888, 660), interpolation=cv2.INTER_AREA)
         if st["preview_exp"] != "auto":
             small = cv2.LUT(small, GAMMA)
         md = latest["md"]
         txt = f"exp {md.get('ExposureTime', 0)} us  gain {md.get('AnalogueGain', 0):.1f}  |  {status_line()}"
         cv2.putText(small, txt, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        sx, sy = 888 / fw, 660 / fh
+        cv2.rectangle(small, (int(x0 * sx), int(y0 * sy)), (int(x1 * sx), int(y1 * sy)), (255, 255, 255), 1)
+        frac = foc / st["focus_max"] if st["focus_max"] > 0 else 0.0
+        col = (0, 220, 0) if frac >= 0.95 else (0, 220, 255) if frac >= 0.8 else (0, 0, 255)
+        cv2.rectangle(small, (10, 620), (10 + int(400 * frac), 645), col, -1)
+        cv2.rectangle(small, (10, 620), (410, 645), (255, 255, 255), 1)
+        cv2.putText(small, f"ostrosc {foc:.0f}  max {st['focus_max']:.0f}  ({100 * frac:.0f}%)", (420, 642),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
         data = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
         with jpeg_cond:
             jpeg["data"], jpeg["n"] = data, jpeg["n"] + 1
@@ -168,6 +192,39 @@ def countdown(r: dict) -> None:
 
 
 def save_and_decode(r: dict) -> None:
+    try:
+        _save(r)
+    finally:
+        with lock:
+            if st["rec"] is r:
+                st["rec"], st["mode"] = None, "idle"
+        set_exposure(st["preview_exp"])
+    subprocess.Popen(["nice", "-n", "5", "python3", str(HERE / "decode_rt.py"), str(r["dir"])],
+                     stdout=open(r["dir"] / "decode.log", "w"), stderr=subprocess.STDOUT)
+
+
+def fc_info(d: Path, t_first: float, t_last: float) -> dict:
+    """gyro.npy: t_ms (względem pierwszej klatki), gyro x y z, acc x y z - surowe int16 z MSP_RAW_IMU.
+    attitude.npy: t_ms, roll, pitch, yaw [deg]. Zakres: od 1 s przed pierwszą do 1 s po ostatniej klatce."""
+    if fc is None:
+        return {"status": fc_cfg}
+    while now_ms() < t_last + 1100:
+        time.sleep(0.05)
+    imu, att = fc.between(t_first - 1000, t_last + 1000)
+    imu[:, 0] -= t_first
+    att[:, 0] -= t_first
+    np.save(d / "gyro.npy", imu)
+    np.save(d / "attitude.npy", att)
+    inside = imu[(imu[:, 0] >= 0) & (imu[:, 0] <= t_last - t_first), 0]
+    gap = float(np.diff(np.r_[-1000.0, imu[:, 0], t_last - t_first + 1000]).max())
+    mount = Path.home() / "vision_id_rt" / "fc_mount.json"
+    return {"status": fc_cfg, "samples": len(imu), "rate_hz": round(len(inside) / max((t_last - t_first) / 1000, 1e-3), 1),
+            "max_gap_ms": round(gap, 1), "errors": fc.errors, "reconnects": fc.reconnects,
+            "clock": "CLOCK_MONOTONIC, ten sam co SensorTimestamp klatek",
+            "mount_at_recording": json.loads(mount.read_text()) if mount.exists() else None}
+
+
+def _save(r: dict) -> None:
     d = r["dir"]
     d.mkdir(parents=True)
     # JPEG w 3 wątkach (cv2 zwalnia GIL), potem ffmpeg tylko przepakowuje do AVI bez przekodowania
@@ -179,7 +236,7 @@ def save_and_decode(r: dict) -> None:
             f.write(j)
     del jpgs
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "mjpeg", "-framerate", str(FPS),
-                    "-i", str(d / "frames.mjpg"), "-c", "copy", str(d / "raw.avi")], check=False)
+                    "-i", str(d / "frames.mjpg"), "-c", "copy", "-r", str(FPS), str(d / "raw.avi")], check=False)
     if (d / "raw.avi").exists():
         (d / "frames.mjpg").unlink()
     ts = r["ts"] - r["ts"][0]
@@ -187,14 +244,10 @@ def save_and_decode(r: dict) -> None:
     dt = np.diff(ts)
     info = {"exposure_us": args.exposure, "size": [W, H], "fps_set": FPS, "frames": r["n"],
             "fps_measured": round(1000 / dt.mean(), 2), "dt_max_ms": round(float(dt.max()), 2),
-            "gaps": int((dt > 1.5 * 1000 / FPS).sum()), "arduino": ard_cfg}
+            "gaps": int((dt > 1.5 * 1000 / FPS).sum()), "arduino": ard_cfg,
+            "fc": fc_info(d, float(r["ts"][0]), float(r["ts"][-1]))}
     (d / "info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False))
-    with lock:
-        st["rec"], st["mode"] = None, "idle"   # można nagrywać następne, dekoder liczy w tle
-    set_exposure(st["preview_exp"])
     del r["frames"]
-    subprocess.Popen(["nice", "-n", "5", "python3", str(HERE / "decode_rec.py"), str(d)],
-                     stdout=open(d / "decode.log", "w"), stderr=subprocess.STDOUT)
 
 
 def rec_dir(name: str):
@@ -280,6 +333,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 shutil.rmtree(d)
                 self._json({"ok": True, "free_mb": free_mb()})
+        elif u.path == "/focus_reset":
+            st["focus_max"] = st["focus"]
+            self._json({"ok": True})
         elif u.path == "/exposure":
             st["preview_exp"] = q.get("us", "250")
             if st["mode"] == "idle":
@@ -299,7 +355,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif u.path == "/status":
             self._json({"mode": st["mode"], "line": status_line(), "free_mb": free_mb(), "arduino": ard_cfg,
-                        "exposure_rec": args.exposure, "preview_exp": st["preview_exp"], "recordings": recordings()})
+                        "fc": f"{fc_cfg}, {fc.rate_hz():.0f} Hz, błędy {fc.errors}" if fc else fc_cfg,
+                        "exposure_rec": args.exposure, "preview_exp": st["preview_exp"], "recordings": recordings(),
+                        "focus": round(st["focus"], 1), "focus_max": round(st["focus_max"], 1)})
         elif u.path == "/stream":
             def live():
                 n = -1
@@ -361,5 +419,5 @@ class Handler(BaseHTTPRequestHandler):
 
 threading.Thread(target=capture_loop, daemon=True).start()
 threading.Thread(target=preview_loop, daemon=True).start()
-print(f"Stanowisko: http://169.254.12.2:{args.port}  (nadajnik: {ard_cfg})", flush=True)
+print(f"Stanowisko: http://{socket.gethostname()}.local:{args.port}  (nadajnik: {ard_cfg}; {fc_cfg})", flush=True)
 ThreadingHTTPServer(("0.0.0.0", args.port), Handler).serve_forever()

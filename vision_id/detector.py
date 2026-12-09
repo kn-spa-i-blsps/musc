@@ -78,6 +78,7 @@ class ReceiverConfig:
     motion_comp: bool = True         # kompensacja ruchu kamery
     hfov_deg: float = 65.0           # poziome pole widzenia kamery (do kąta)
     group_radius_px: float = 150.0   # diody jednego drona są bliżej niż to
+    drone_radius_px: float = 400.0   # tory z tym samym ID w tym promieniu to jeden dron
     core_lock: bool = True           # gdy dioda świeci: tor na środek jej białego, prześwietlonego rdzenia
     core_px: int = 16                # promień szukania rdzenia wokół toru [px]
     core_tol: float = 8.0            # rdzeń = piksele najwyżej o tyle ciemniejsze od najjaśniejszego
@@ -725,7 +726,7 @@ class LedIdReceiver:
                 key = (lambda t: (t.id_confirmed, t.core)) if self.cfg.anchor == "core_conf" else (lambda t: t.core)
                 anchor = max(members, key=key)
                 group = [t for t in members
-                         if math.hypot(t.x - anchor.x, t.y - anchor.y) < self.cfg.group_radius_px
+                         if math.hypot(t.x - anchor.x, t.y - anchor.y) < self.cfg.drone_radius_px
                          and t.core >= anchor.core - 3]
                 if self.cfg.core_drop:
                     # źródło nie ciemnieje nagle o kilkadziesiąt poziomów - jeśli najjaśniejszy
@@ -739,7 +740,7 @@ class LedIdReceiver:
             else:
                 anchor = max(members, key=lambda t: (t.on_peak, t.contrast))
                 group = [t for t in members
-                         if math.hypot(t.x - anchor.x, t.y - anchor.y) < self.cfg.group_radius_px
+                         if math.hypot(t.x - anchor.x, t.y - anchor.y) < self.cfg.drone_radius_px
                          and t.on_peak >= anchor.on_peak - 10 and t.contrast >= 0.5 * anchor.contrast]
             xs = np.array([t.x for t in group])
             ys = np.array([t.y for t in group])

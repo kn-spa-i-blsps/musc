@@ -32,6 +32,7 @@ struct Config {
     size_t max_tracks = 24;
     double hfov_deg = 65.0;
     double group_radius_px = 150.0;
+    double drone_radius_px = 400.0;
     double core_drop = 15.0;
     double cv_window_ms = 300.0;
     double cv_max_gap_ms = 250.0;

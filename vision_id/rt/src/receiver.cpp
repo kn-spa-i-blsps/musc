@@ -470,7 +470,7 @@ std::vector<Drone> Receiver::group(double ts) {
             if (t->core > anchor->core) anchor = t;
         std::vector<const Track*> grp;
         for (const Track* t : members)
-            if (std::hypot(t->x - anchor->x, t->y - anchor->y) < cfg_.group_radius_px && t->core >= anchor->core - 3)
+            if (std::hypot(t->x - anchor->x, t->y - anchor->y) < cfg_.drone_radius_px && t->core >= anchor->core - 3)
                 grp.push_back(t);
         if (cfg_.core_drop) {
             auto it = src_core_.find(id);
